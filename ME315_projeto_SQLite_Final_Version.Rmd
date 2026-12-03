@@ -1,0 +1,745 @@
+---
+title: "ME315 — Credenciamento Docente / Scimago (2022–2025)"
+subtitle: "Etapas 1 a 3: base SJR, modelagem relacional e ISSNs"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: false
+---
+
+> **Como usar:** salve este `.Rmd` no mesmo projeto do Posit Cloud que contém o **banco SQLite atualizado** e `importar_sjr_em_lote.R`. O nome usado aqui é `scimago_2025_matematica_economia.sqlite`; ajuste o caminho se você renomeou o arquivo. Faça uma **cópia de segurança** antes de executar chunks que criam estruturas ou inserem registros. A importação é **opcional** (`eval=FALSE`) porque os 108 CSVs já foram importados e validados no seu ambiente.
+>
+> **Escopo desta versão:** inclui a Etapa 3 (correspondência ISSN).
+>
+> **Divisão de responsabilidades:** o R abre a conexão e opcionalmente carrega CSVs; as consultas, filtros, rankings, junções e estruturas relacionais são processados pelo **SQLite**.
+>
+> **Resultados confirmados pelo grupo (base completa no Posit Cloud):** 108 combinações, 31.449 periódicos, 52.537 associações ISSN e nenhuma ambiguidade na consulta de ISSNs. Os valores foram reportados a partir do banco do grupo; não foram recalculados por esta cópia local.
+
+# Etapa 1 — Base Scimago e percentis
+
+## 01 — Conexão com o banco (R)
+
+```{r conexao, message=FALSE}
+library(DBI)
+library(RSQLite)
+
+banco <- "scimago_2025_matematica_economia.sqlite"
+stopifnot(file.exists(banco))
+
+con <- dbConnect(RSQLite::SQLite(), dbname = banco)
+dbListTables(con)
+```
+
+## 02 — Importação em lote (R; **opcional**, somente se houver novos CSVs)
+
+
+```{r importacao-opcional, eval=FALSE}
+source("importar_sjr_em_lote.R", local = TRUE)
+```
+
+## 03 — Conferência da tabela principal (SQL)
+
+```{sql connection=con}
+SELECT
+    COUNT(*) AS total_registros,
+    COUNT(DISTINCT sourceid) AS periodicos_distintos,
+    COUNT(sjr) AS registros_com_sjr,
+    COUNT(*) - COUNT(sjr) AS registros_sem_sjr
+FROM sjr_ranking
+WHERE ano BETWEEN 2022 AND 2025
+```
+
+## 04 — Cobertura por ano (SQL)
+
+```{sql connection=con}
+SELECT
+    ano,
+    COUNT(DISTINCT area_download) AS areas_importadas,
+    COUNT(*) AS total_registros,
+    COUNT(DISTINCT sourceid) AS periodicos_distintos,
+    COUNT(sjr) AS registros_com_sjr,
+    COUNT(*) - COUNT(sjr) AS registros_sem_sjr
+FROM sjr_ranking
+WHERE ano BETWEEN 2022 AND 2025
+GROUP BY ano
+ORDER BY ano DESC
+```
+
+
+## 05 — Cobertura detalhada por área e ano (SQL)
+
+```{sql connection=con}
+SELECT
+    ano,
+    area_download,
+    COUNT(*) AS total_registros,
+    COUNT(DISTINCT sourceid) AS periodicos_distintos,
+    COUNT(sjr) AS registros_com_sjr
+FROM sjr_ranking
+WHERE ano BETWEEN 2022 AND 2025
+GROUP BY ano, area_download
+ORDER BY ano DESC, area_download
+```
+
+## 06 — Identificar combinações de área e ano ausentes (SQL)
+
+```{sql connection=con}
+WITH anos(ano) AS (
+    VALUES (2022), (2023), (2024), (2025)
+),
+areas AS (
+    SELECT DISTINCT area_download
+    FROM sjr_ranking
+    WHERE ano = 2025
+),
+combinacoes AS (
+    SELECT a.ano, b.area_download
+    FROM anos AS a
+    CROSS JOIN areas AS b
+)
+SELECT
+    c.ano,
+    c.area_download AS area_pendente
+FROM combinacoes AS c
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM sjr_ranking AS s
+    WHERE s.ano = c.ano
+      AND s.area_download = c.area_download
+)
+ORDER BY c.ano DESC, c.area_download
+```
+
+> Esperado: zero linhas, desde que as 27 áreas de 2025 sejam a lista de referência.
+
+## 07 — Verificar duplicações internas (SQL)
+
+```{sql connection=con}
+SELECT
+    ano,
+    area_download,
+    sourceid,
+    COUNT(*) AS ocorrencias
+FROM sjr_ranking
+GROUP BY ano, area_download, sourceid
+HAVING COUNT(*) > 1
+ORDER BY ocorrencias DESC
+```
+
+> Esperado: zero linhas. A mesma revista em áreas ou anos diferentes **não** é duplicação indevida.
+
+## 08 — Índice auxiliar para as consultas (SQL; seguro para reexecutar)
+
+```{sql connection=con}
+CREATE INDEX IF NOT EXISTS idx_sjr_ano_area_sjr
+ON sjr_ranking (ano, area_download, sjr DESC)
+```
+
+## 09 — VIEW dos percentis por área e ano (SQL)
+
+> Esta VIEW utiliza a fórmula acordada para os testes. `IF NOT EXISTS` preserva a VIEW já existente no seu banco. Se alterarmos a fórmula no futuro, será preciso substituí-la explicitamente.
+
+```{sql connection=con}
+CREATE VIEW IF NOT EXISTS vw_sjr_percentis AS
+WITH ranking AS (
+    SELECT
+        sourceid,
+        titulo,
+        ano,
+        area_download,
+        sjr,
+        COUNT(*) OVER (
+            PARTITION BY ano, area_download
+        ) AS total_revistas,
+        RANK() OVER (
+            PARTITION BY ano, area_download
+            ORDER BY sjr DESC
+        ) AS posicao
+    FROM sjr_ranking
+    WHERE sjr IS NOT NULL
+      AND ano BETWEEN 2022 AND 2025
+)
+SELECT
+    sourceid,
+    titulo,
+    ano,
+    area_download,
+    sjr,
+    posicao,
+    (total_revistas - posicao + 1.0) / total_revistas AS percentil
+FROM ranking
+```
+
+## 10 — VIEW da melhor classificação por periódico (SQL)
+
+```{sql connection=con}
+CREATE VIEW IF NOT EXISTS vw_sjr_melhores AS
+WITH revistas AS (
+    SELECT
+        sourceid,
+        MAX(titulo) AS titulo
+    FROM sjr_ranking
+    WHERE ano BETWEEN 2022 AND 2025
+    GROUP BY sourceid
+),
+melhores AS (
+    SELECT
+        sourceid,
+        titulo,
+        ano,
+        area_download,
+        percentil,
+        ROW_NUMBER() OVER (
+            PARTITION BY sourceid
+            ORDER BY
+                percentil DESC,
+                ano DESC,
+                area_download ASC
+        ) AS ordem
+    FROM vw_sjr_percentis
+)
+SELECT
+    r.sourceid,
+    COALESCE(m.titulo, r.titulo) AS titulo,
+    m.ano AS melhor_ano,
+    m.area_download AS melhor_area,
+    ROUND(COALESCE(m.percentil, 0), 4) AS maior_percentil
+FROM revistas AS r
+LEFT JOIN melhores AS m
+    ON r.sourceid = m.sourceid
+   AND m.ordem = 1
+```
+
+## 11 — Conferir se as VIEWs existem (SQL)
+
+```{sql connection=con}
+SELECT name, type
+FROM sqlite_master
+WHERE type = 'view'
+  AND name IN ('vw_sjr_percentis', 'vw_sjr_melhores')
+ORDER BY name
+```
+
+> Esperado: duas linhas, uma para cada VIEW.
+
+## 12 — Testar classificação de um periódico (SQL)
+
+```{sql connection=con}
+SELECT
+    sourceid,
+    titulo,
+    ano,
+    area_download,
+    sjr,
+    posicao,
+    ROUND(percentil, 4) AS percentil
+FROM vw_sjr_percentis
+WHERE sourceid = 28973
+ORDER BY percentil DESC, ano DESC
+```
+
+> `28973` corresponde à *Journal of Econometrics*. Poderá haver diversas linhas, pois há vários anos e áreas.
+
+## 13 — Testar a melhor pontuação desse periódico (SQL)
+
+```{sql connection=con}
+SELECT
+    sourceid,
+    titulo,
+    melhor_ano,
+    melhor_area,
+    maior_percentil
+FROM vw_sjr_melhores
+WHERE sourceid = 28973
+```
+
+> Esperado: apenas uma linha por `sourceid`.
+
+## 14 — Consultar os vinte melhores resultados disponíveis (SQL)
+
+```{sql connection=con}
+SELECT
+    sourceid,
+    titulo,
+    melhor_ano,
+    melhor_area,
+    maior_percentil
+FROM vw_sjr_melhores
+ORDER BY maior_percentil DESC, titulo
+LIMIT 20
+```
+
+## 15 — Verificação geral das pontuações (SQL)
+
+```{sql connection=con}
+SELECT
+    COUNT(*) AS total_periodicos,
+    SUM(CASE WHEN maior_percentil = 0 THEN 1 ELSE 0 END) AS sem_pontuacao,
+    MIN(maior_percentil) AS menor_percentil,
+    MAX(maior_percentil) AS maior_percentil
+FROM vw_sjr_melhores
+```
+
+
+# Etapa 2 — Modelagem relacional de docentes e publicações
+
+> **Pré-requisito:** a tabela `sjr_ranking` já contém os quatro anos, e as VIEWs `vw_sjr_percentis` e `vw_sjr_melhores` já foram criadas acima. Vamos adicionar `periodicos`, `docentes`, `artigos` e `autorias` ao **mesmo banco**.
+
+## 16 — Ativar a verificação das chaves estrangeiras (SQL)
+
+> No SQLite, esta opção vale para a **conexão atual**. Por isso deve ser executada novamente a cada nova sessão antes de inserir ou modificar dados relacionados.
+
+```{sql connection=con}
+PRAGMA foreign_keys = ON
+```
+
+## 17 — Conferir se as chaves estrangeiras estão ativadas (SQL)
+
+```{sql connection=con}
+PRAGMA foreign_keys
+```
+
+
+## 18 — Criar tabela de identificação única dos periódicos (SQL)
+
+```{sql connection=con}
+CREATE TABLE IF NOT EXISTS periodicos (
+    sourceid INTEGER PRIMARY KEY,
+    titulo TEXT NOT NULL
+)
+```
+
+> `sourceid` é o identificador do Scimago. A revista aparece **uma vez** nesta tabela, mas pode aparecer muitas vezes na tabela `sjr_ranking`, porque possui classificações por ano e por área.
+
+## 19 — Preencher `periodicos` sem duplicar revistas (SQL)
+
+```{sql connection=con}
+INSERT OR IGNORE INTO periodicos (sourceid, titulo)
+WITH revistas AS (
+    SELECT
+        sourceid,
+        titulo,
+        ROW_NUMBER() OVER (
+            PARTITION BY sourceid
+            ORDER BY ano DESC, area_download ASC
+        ) AS ordem
+    FROM sjr_ranking
+    WHERE sourceid IS NOT NULL
+)
+SELECT
+    sourceid,
+    titulo
+FROM revistas
+WHERE ordem = 1
+```
+
+> A carga é idempotente: `INSERT OR IGNORE` evita inserir uma revista que já foi cadastrada. Se o título de um periódico tiver mudado, esta consulta não sobrescreve o cadastro existente.
+
+## 20 — Validar o cadastro dos periódicos (SQL)
+
+```{sql connection=con}
+SELECT
+    (SELECT COUNT(*) FROM periodicos) AS periodicos_cadastrados,
+    (SELECT COUNT(DISTINCT sourceid)
+     FROM sjr_ranking) AS periodicos_distintos_sjr
+```
+
+
+## 21 — Criar a tabela de docentes (SQL)
+
+```{sql connection=con}
+CREATE TABLE IF NOT EXISTS docentes (
+    id_docente INTEGER PRIMARY KEY,
+    nome TEXT NOT NULL,
+    link_lattes TEXT UNIQUE
+)
+```
+
+> Não armazenaremos senhas nem condições médicas nesta tabela. O controle de acesso e os períodos especiais serão planejados em etapas posteriores.
+
+## 22 — Criar a tabela de artigos publicados (SQL)
+
+```{sql connection=con}
+CREATE TABLE IF NOT EXISTS artigos (
+    id_artigo INTEGER PRIMARY KEY,
+    titulo TEXT NOT NULL,
+    ano_publicacao INTEGER NOT NULL
+        CHECK (ano_publicacao BETWEEN 1900 AND 2100),
+    nome_periodico TEXT NOT NULL,
+    sourceid INTEGER,
+    doi TEXT UNIQUE,
+    FOREIGN KEY (sourceid)
+        REFERENCES periodicos(sourceid)
+)
+```
+
+> `sourceid` pode ser `NULL` quando ainda não foi possível identificar a revista no Scimago. O DOI é uma ajuda para detectar duplicações.
+
+## 23 — Criar tabela de autoria (N:N) (SQL)
+
+```{sql connection=con}
+CREATE TABLE IF NOT EXISTS autorias (
+    id_docente INTEGER NOT NULL,
+    id_artigo INTEGER NOT NULL,
+    PRIMARY KEY (id_docente, id_artigo),
+    FOREIGN KEY (id_docente)
+        REFERENCES docentes(id_docente)
+        ON DELETE CASCADE,
+    FOREIGN KEY (id_artigo)
+        REFERENCES artigos(id_artigo)
+        ON DELETE CASCADE
+)
+```
+
+> Uma publicação pode estar vinculada a vários docentes, mas a chave primária composta impede o mesmo vínculo de ser cadastrado duas vezes.
+
+## 24 — Criar índices auxiliares (SQL)
+
+> Os três índices abaixo podem ser criados em chunks separados ou executados individualmente no editor SQL. Aqui mantemos **um comando por chunk**
+
+```{sql connection=con}
+CREATE INDEX IF NOT EXISTS idx_artigos_sourceid_ano
+ON artigos (sourceid, ano_publicacao)
+```
+
+```{sql connection=con}
+CREATE INDEX IF NOT EXISTS idx_sjr_sourceid
+ON sjr_ranking (sourceid)
+```
+
+```{sql connection=con}
+CREATE INDEX IF NOT EXISTS idx_autorias_artigo
+ON autorias (id_artigo)
+```
+
+## 25 — Verificar as tabelas do banco (SQL)
+
+```{sql connection=con}
+SELECT
+    name AS tabela,
+    type AS tipo
+FROM sqlite_master
+WHERE type = 'table'
+ORDER BY name
+```
+
+
+## 26 — Conferir quantidades e os primeiros cadastros (SQL)
+
+```{sql connection=con}
+SELECT
+    (SELECT COUNT(*) FROM periodicos) AS periodicos_cadastrados,
+    (SELECT COUNT(DISTINCT sourceid)
+     FROM sjr_ranking) AS periodicos_distintos_sjr,
+    (SELECT COUNT(*) FROM docentes) AS docentes_cadastrados,
+    (SELECT COUNT(*) FROM artigos) AS artigos_cadastrados,
+    (SELECT COUNT(*) FROM autorias) AS autorias_cadastradas
+```
+
+
+## 27 — Inspecionar chave estrangeira de `artigos` (SQL)
+
+```{sql connection=con}
+PRAGMA foreign_key_list('artigos')
+```
+
+> Deve haver um relacionamento da coluna `sourceid` para `periodicos(sourceid)`.
+
+## 28 — Inspecionar chaves estrangeiras de `autorias` (SQL)
+
+```{sql connection=con}
+PRAGMA foreign_key_list('autorias')
+```
+
+
+
+## 29 — Verificar violações de integridade referencial (SQL)
+
+```{sql connection=con}
+PRAGMA foreign_key_check
+```
+
+
+
+## 30 — Testar JOIN entre periódicos e pontuação SJR (SQL)
+
+```{sql connection=con}
+SELECT
+    p.sourceid,
+    p.titulo,
+    m.melhor_ano,
+    m.melhor_area,
+    COALESCE(m.maior_percentil, 0) AS maior_percentil
+FROM periodicos AS p
+LEFT JOIN vw_sjr_melhores AS m
+    ON p.sourceid = m.sourceid
+ORDER BY maior_percentil DESC, p.titulo ASC
+LIMIT 20
+```
+
+
+## 31 — Inspecionar ISSNs que serão úteis no cruzamento com o Lattes (SQL)
+
+```{sql connection=con}
+SELECT
+    sourceid,
+    titulo,
+    issn_raw,
+    ano,
+    area_download
+FROM sjr_ranking
+WHERE issn_raw IS NOT NULL
+  AND TRIM(issn_raw) <> ''
+ORDER BY ano DESC, area_download, titulo
+LIMIT 10
+```
+
+
+## 32 — Consulta preparada para relacionar docentes e publicações (SQL)
+
+```{sql connection=con}
+SELECT
+    d.id_docente,
+    d.nome AS docente,
+    a.id_artigo,
+    a.titulo AS artigo,
+    a.ano_publicacao,
+    a.nome_periodico,
+    COALESCE(m.maior_percentil, 0) AS pontuacao_sjr
+FROM docentes AS d
+INNER JOIN autorias AS au
+    ON au.id_docente = d.id_docente
+INNER JOIN artigos AS a
+    ON a.id_artigo = au.id_artigo
+LEFT JOIN vw_sjr_melhores AS m
+    ON m.sourceid = a.sourceid
+ORDER BY d.nome, pontuacao_sjr DESC, a.ano_publicacao DESC
+```
+
+
+
+# Etapa 3 — Identificadores ISSN e integração futura com o Lattes
+
+> **Objetivo:** converter `issn_raw` em registros individuais, mapear ISSN para `sourceid` e separar correspondências únicas das que exigem revisão manual. Este capítulo **não importa currículos Lattes**: somente prepara a chave de cruzamento.
+
+
+## 33 — Criar tabela `periodicos_issn` (SQL)
+
+```{sql connection=con}
+CREATE TABLE IF NOT EXISTS periodicos_issn (
+    sourceid INTEGER NOT NULL,
+    issn TEXT NOT NULL,
+    PRIMARY KEY (sourceid, issn),
+    FOREIGN KEY (sourceid) REFERENCES periodicos(sourceid)
+)
+```
+
+## 34 — Separar e normalizar os ISSNs do Scimago (SQL)
+
+> Esta consulta aceita ISSNs separados por vírgula ou ponto e vírgula, retira espaços/hífens e exige o formato de **oito caracteres**. A **verificação matemática do dígito de controle** será apenas auditada mais adiante, sem exclusão automática de registros. Quando há vários anos/áreas, `DISTINCT` e a chave composta removem repetições da mesma associação.
+
+```{sql connection=con}
+INSERT OR IGNORE INTO periodicos_issn (sourceid, issn)
+WITH RECURSIVE
+origem AS (
+    SELECT DISTINCT
+        sourceid,
+        UPPER(REPLACE(issn_raw, ';', ',')) AS restante
+    FROM sjr_ranking
+    WHERE sourceid IS NOT NULL
+      AND issn_raw IS NOT NULL
+      AND TRIM(issn_raw) <> ''
+),
+partes(sourceid, token, restante) AS (
+    SELECT
+        sourceid,
+        TRIM(SUBSTR(restante, 1, INSTR(restante || ',', ',') - 1)),
+        SUBSTR(restante, INSTR(restante || ',', ',') + 1)
+    FROM origem
+    UNION ALL
+    SELECT
+        sourceid,
+        TRIM(SUBSTR(restante, 1, INSTR(restante || ',', ',') - 1)),
+        SUBSTR(restante, INSTR(restante || ',', ',') + 1)
+    FROM partes
+    WHERE restante <> ''
+),
+normalizados AS (
+    SELECT
+        sourceid,
+        REPLACE(REPLACE(TRIM(token), '-', ''), ' ', '') AS issn
+    FROM partes
+)
+SELECT DISTINCT sourceid, issn
+FROM normalizados
+WHERE LENGTH(issn) = 8
+  AND SUBSTR(issn, 1, 7) NOT GLOB '*[^0-9]*'
+  AND SUBSTR(issn, 8, 1) GLOB '[0-9X]'
+```
+
+## 35 — Índice para busca de ISSN (SQL)
+
+```{sql connection=con}
+CREATE INDEX IF NOT EXISTS idx_periodicos_issn_issn
+ON periodicos_issn (issn)
+```
+
+## 36 — Conferir o mapa ISSN → periódico (SQL)
+
+```{sql connection=con}
+SELECT
+    p.sourceid,
+    p.titulo,
+    i.issn
+FROM periodicos AS p
+JOIN periodicos_issn AS i
+  ON i.sourceid = p.sourceid
+ORDER BY p.titulo, i.issn
+LIMIT 20
+```
+
+> Uma revista com ISSN impresso e eletrônico aparece em duas linhas, com o **mesmo** `sourceid`. Isso é esperado.
+
+## 37 — Detectar ISSNs ambíguos (SQL)
+
+```{sql connection=con}
+SELECT
+    issn,
+    COUNT(DISTINCT sourceid) AS periodicos_associados,
+    GROUP_CONCAT(DISTINCT sourceid) AS sourceids
+FROM periodicos_issn
+GROUP BY issn
+HAVING COUNT(DISTINCT sourceid) > 1
+ORDER BY periodicos_associados DESC, issn
+```
+
+
+## 38 — Criar VIEW com correspondências unívocas (SQL)
+
+```{sql connection=con}
+CREATE VIEW IF NOT EXISTS vw_issn_unicos AS
+SELECT
+    issn,
+    MIN(sourceid) AS sourceid
+FROM periodicos_issn
+GROUP BY issn
+HAVING COUNT(DISTINCT sourceid) = 1
+```
+
+> `MIN(sourceid)` aqui não escolhe arbitrariamente uma revista: o `HAVING` garante que **existe apenas um** `sourceid` distinto por ISSN.
+
+## 39 — Testar correspondência com a classificação SJR (SQL)
+
+> Exemplo de consulta para `Journal of Econometrics` (`sourceid = 28973`). A tabela retornará uma linha por ISSN conhecido deste periódico; não presume que exista um ISSN específico.
+
+```{sql connection=con}
+SELECT
+    i.issn,
+    p.sourceid,
+    p.titulo,
+    s.melhor_ano,
+    s.melhor_area,
+    s.maior_percentil
+FROM vw_issn_unicos AS i
+JOIN periodicos AS p
+  ON p.sourceid = i.sourceid
+LEFT JOIN vw_sjr_melhores AS s
+  ON s.sourceid = p.sourceid
+WHERE p.sourceid = 28973
+ORDER BY i.issn
+```
+
+## 40 — Medir cobertura de ISSNs (SQL)
+
+```{sql connection=con}
+SELECT
+    (SELECT COUNT(*) FROM periodicos) AS total_periodicos,
+    (SELECT COUNT(*) FROM periodicos_issn) AS total_associacoes_issn,
+    (SELECT COUNT(DISTINCT sourceid) FROM periodicos_issn) AS periodicos_com_issn,
+    (SELECT COUNT(*) FROM vw_issn_unicos) AS issns_com_correspondencia_unica
+```
+
+> Resultado informado pelo grupo: **31.449 / 52.537 / 31.448 / 52.537**. As contagens não garantem, por si só, validade do dígito verificador nem o acerto de todas as correspondências.
+
+## 41 — Identificar periódicos sem ISSN (SQL)
+
+```{sql connection=con}
+SELECT
+    p.sourceid,
+    p.titulo,
+    GROUP_CONCAT(DISTINCT s.issn_raw) AS issn_original
+FROM periodicos AS p
+LEFT JOIN periodicos_issn AS i
+  ON i.sourceid = p.sourceid
+LEFT JOIN sjr_ranking AS s
+  ON s.sourceid = p.sourceid
+WHERE i.sourceid IS NULL
+GROUP BY p.sourceid, p.titulo
+```
+
+
+## 42 — Auditar o dígito verificador dos ISSNs (SQL; sem alterar dados)
+
+> O último caractere do ISSN é um dígito verificador (pode ser `X`). Esta consulta identifica registros cujo **cálculo módulo 11** não fecha. A estrutura dos ISSNs já foi filtrada para oito caracteres, mas isso não equivale à validação do dígito verificador.
+
+```{sql connection=con}
+WITH somas AS (
+    SELECT
+        issn,
+        (CAST(SUBSTR(issn, 1, 1) AS INTEGER) * 8 +
+         CAST(SUBSTR(issn, 2, 1) AS INTEGER) * 7 +
+         CAST(SUBSTR(issn, 3, 1) AS INTEGER) * 6 +
+         CAST(SUBSTR(issn, 4, 1) AS INTEGER) * 5 +
+         CAST(SUBSTR(issn, 5, 1) AS INTEGER) * 4 +
+         CAST(SUBSTR(issn, 6, 1) AS INTEGER) * 3 +
+         CAST(SUBSTR(issn, 7, 1) AS INTEGER) * 2 +
+         CASE WHEN SUBSTR(issn, 8, 1) = 'X'
+              THEN 10
+              ELSE CAST(SUBSTR(issn, 8, 1) AS INTEGER)
+         END) AS soma
+    FROM (SELECT DISTINCT issn FROM periodicos_issn)
+)
+SELECT
+    COUNT(*) AS issns_invalidos_digito_verificador
+FROM somas
+WHERE (soma % 11) <> 0
+```
+
+
+## 43 — Verificação final de integridade SQLite (SQL)
+
+```{sql connection=con}
+PRAGMA foreign_key_check
+```
+
+> Resultado esperado: nenhuma linha. A checagem cobre as chaves estrangeiras **declaradas**
+
+## 44 — Inspecionar as VIEWs disponíveis (SQL)
+
+```{sql connection=con}
+SELECT name, type
+FROM sqlite_master
+WHERE type = 'view'
+  AND name IN ('vw_sjr_percentis', 'vw_sjr_melhores', 'vw_issn_unicos')
+ORDER BY name
+```
+
+
+## 45 — Encerrar a conexão (R)
+
+```{r encerrar-conexao}
+if (DBI::dbIsValid(con)) DBI::dbDisconnect(con)
+```
+
+# Próximas etapas — em desenvolvimento
+
+A etapa de **importação do Lattes** será realizada por um colega. As tarefas e os requisitos de integração estão descritos em `README.md`.
+
+- Extrair artigos efetivamente **publicados** no periódico a partir de XML exportado com autorização do titular; R pode ser usado somente como **leitor/limpador**, mantendo o cruzamento e os cálculos em SQL.
+- Normalizar DOI, ISSN e títulos; detectar duplicações e **não associar automaticamente** periódicos ambíguos ou sem confirmação.
+- Preencher `docentes`, `artigos`, `autorias` e reconciliar os vínculos de autoria.
+- Definir data de avaliação e período-base de artigos (4 anos, ampliável segundo critérios especiais); manter janela SJR de referência de 4 anos.
+- Selecionar **até quatro melhores artigos** e somar as pontuações elegíveis (≥ 0,25), verificando se o total é ≥ 1,25.
+- Confirmar a fórmula de percentil e o tratamento de empates com o professor. A formulação atual é **provisória**.
+- Desenvolver interface web, controle de acesso e implantação na nuvem.
